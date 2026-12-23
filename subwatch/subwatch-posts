@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Watch the newest posts of one or more subreddits in hwatch.
+# Requires: reddit_posts.py (on $PATH), jq, hwatch
+
+usage() {
+  cat <<USAGE
+Usage: ${0##*/} [options] SUBREDDIT
+
+SUBREDDIT may join several subs with '+', e.g. politics+worldnews
+
+  -n, --interval SEC   refresh every SEC seconds (default: 120)
+  -l, --log            log to ~/logs/posts-SUBREDDIT.out (default: off)
+  -f, --logfile FILE   log to FILE instead
+  -1, --once           print once and exit, without hwatch
+  -h, --help           show this help
+USAGE
+}
+
+die() { echo "${0##*/}: $*" >&2; exit 1; }
+
+show_posts() {
+  local extra=()
+  # Post bodies aren't shown here, so skip fetching them if reddit_posts.py supports that.
+  [[ $(reddit_posts.py --help 2>/dev/null) == *--no-text* ]] && extra=(--no-text)
+
+  reddit_posts.py -f json -o - --sort new "${extra[@]}" "$1" | jq -r '
+    def color($c; $s): "\u001b[\($c)m\($s)\u001b[0m";
+    def clean: gsub("[[:cntrl:]]"; " ");        # no terminal escapes from post data
+    def untrack: gsub("(?<=[?&])utm_[^&#]*&?"; "") | sub("[?&]+(?=#|$)"; "");
+
+    .[]
+    | "\(.created_utc | strflocaltime("%H:%M:%S")) [\(.subreddit)] (\(.score)|\(.num_comments)) [\(.author)] "
+      + color("37"; .title | clean),
+      color("38;5;98"; "https://redd.it/\(.id)") + " " + color("94"; .url | clean | untrack)
+  '
+}
+
+interval=120
+logfile=
+log=false
+once=false
+sub=
+
+while (($#)); do
+  case $1 in
+    -n|--interval) (($# > 1)) || die "$1 needs a number"; interval=$2; shift ;;
+    -l|--log)      log=true ;;
+    -f|--logfile)  (($# > 1)) || die "$1 needs a file name"; log=true; logfile=$2; shift ;;
+    -1|--once)     once=true ;;
+    -h|--help)     usage; exit 0 ;;
+    -*)            die "unknown option: $1 (see --help)" ;;
+    *)             [[ -z $sub ]] || die "give one SUBREDDIT; join several with '+'"; sub=$1 ;;
+  esac
+  shift
+done
+
+sub=${sub#r/}
+[[ -n $sub ]] || { usage >&2; exit 1; }
+[[ $sub =~ ^[A-Za-z0-9_]+(\+[A-Za-z0-9_]+)*$ ]] || die "invalid subreddit: $sub"
+[[ $interval =~ ^[1-9][0-9]*$ ]] || die "interval must be a whole number of seconds"
+
+if $once; then
+  show_posts "$sub"
+  exit
+fi
+
+args=(--no-help-banner -c -n "$interval")
+if $log; then
+  logfile=${logfile:-$HOME/logs/posts-$sub.out}
+  mkdir -p -- "$(dirname -- "$logfile")" || die "can't create the log directory"
+  args+=(-l "$logfile")
+fi
+
+# hwatch runs its command through a shell, so re-run this script with --once.
+self=$(realpath -- "${BASH_SOURCE[0]}")
+exec hwatch "${args[@]}" "$(printf '%q --once %q' "$self" "$sub")"

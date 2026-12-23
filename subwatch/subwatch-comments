@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Watch the newest comments of one or more subreddits in hwatch.
+# Requires: reddit_comments.py (on $PATH), jq, hwatch
+
+usage() {
+  cat <<USAGE
+Usage: ${0##*/} [options] SUBREDDIT
+
+SUBREDDIT may join several subs with '+', e.g. politics+worldnews
+
+  -n, --interval SEC   refresh every SEC seconds (default: 130)
+  -l, --log            log to ~/logs/SUBREDDIT.out, restoring its history (default: off)
+  -f, --logfile FILE   log to FILE instead
+  -1, --once           print once and exit, without hwatch
+  -h, --help           show this help
+USAGE
+}
+
+die() { echo "${0##*/}: $*" >&2; exit 1; }
+
+show_comments() {
+  reddit_comments.py -f json -o - "$1" | jq -r '
+    def color($c; $s): "\u001b[\($c)m\($s)\u001b[0m";
+    def clean: gsub("[[:cntrl:]]"; " ");        # no terminal escapes from comment data
+    def ts: if type == "number" then strflocaltime("%H:%M:%S") else "??:??:??" end;
+    # one line of plain text from the comment HTML, with quotes marked by ">"
+    def text:
+      gsub("<blockquote>"; "> ") | gsub("<br/?>"; " ") | gsub("<[^>]*>"; "")
+      | gsub("&lt;"; "<") | gsub("&gt;"; ">") | gsub("&amp;"; "&")
+      | gsub("[[:space:][:cntrl:]]+"; " ") | sub("^ "; "") | sub(" $"; "");
+
+    .[]
+    | "\(.created_utc | ts) [\(.ups)] " + color("34"; .link_title | clean),
+      (.body_html | text | select(. != "") | " " + .),
+      " " + color("4;94"; "https://www.reddit.com/r/\(.subreddit)/comments/\((.link_id // "") | ltrimstr("t3_"))/_/\(.id)")
+      + " " + color(if .author == "AutoModerator" then "45" else "30;47" end; " \(.author) ")
+      + (if .edited == false or .edited == null then ""
+         else color("30;42"; " \(if (.edited | type) == "number" then .edited | ts else "edited" end) ")
+         end)
+  '
+}
+
+interval=130
+logfile=
+log=false
+once=false
+sub=
+
+while (($#)); do
+  case $1 in
+    -n|--interval) (($# > 1)) || die "$1 needs a number"; interval=$2; shift ;;
+    -l|--log)      log=true ;;
+    -f|--logfile)  (($# > 1)) || die "$1 needs a file name"; log=true; logfile=$2; shift ;;
+    -1|--once)     once=true ;;
+    -h|--help)     usage; exit 0 ;;
+    -*)            die "unknown option: $1 (see --help)" ;;
+    *)             [[ -z $sub ]] || die "give one SUBREDDIT; join several with '+'"; sub=$1 ;;
+  esac
+  shift
+done
+
+sub=${sub#r/}
+[[ -n $sub ]] || { usage >&2; exit 1; }
+[[ $sub =~ ^[A-Za-z0-9_]+(\+[A-Za-z0-9_]+)*$ ]] || die "invalid subreddit: $sub"
+[[ $interval =~ ^[1-9][0-9]*$ ]] || die "interval must be a whole number of seconds"
+
+if $once; then
+  show_comments "$sub"
+  exit
+fi
+
+args=(--no-help-banner -C -c -n "$interval")
+if $log; then
+  logfile=${logfile:-$HOME/logs/$sub.out}
+  mkdir -p -- "$(dirname -- "$logfile")" || die "can't create the log directory"
+  args+=(-l "$logfile")
+fi
+
+# hwatch runs its command through a shell, so re-run this script with --once.
+self=$(realpath -- "${BASH_SOURCE[0]}")
+exec hwatch "${args[@]}" "$(printf '%q --once %q' "$self" "$sub")"
