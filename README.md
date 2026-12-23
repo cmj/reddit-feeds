@@ -67,4 +67,4 @@ Results are saved for 60 seconds so Reddit is not hit too often.
 
 - The scripts read Reddit's web pages, so they can break when Reddit changes its site.
 - Be kind to Reddit: do not refresh more than every few minutes.
-- Post text is not included in the posts feed (Reddit's list page does not have it), but images and thumbnails are.
+- The posts feed includes post text. Reddit's list page does not have it, so it takes one extra request per text post. The text is saved and only fetched again if the post is edited, so the first run is the slow one. Use `--no-text` to turn it off on the command line.

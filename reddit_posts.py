@@ -14,18 +14,20 @@ Requires: pip install curl_cffi beautifulsoup4
 Requires a valid reddit_session cookie AND curl_cffi (Reddit blocks anything else), scraping old.reddit.com (or www with --host www):
 put REDDIT_SESSION=<reddit_session cookie> in a .env-reddit file next to the script (or set $REDDIT_SESSION).
 The cookie is only sent to *.reddit.com. Promoted posts are skipped.
-Listing pages carry no post body text, so there is no selftext; open `permalink` for that.
+Listing pages carry no post body text, so it is fetched with one extra /api/expando request per text post
+and cached on disk (refetched only when the post is edited). Use --no-text to skip this.
 """
 import argparse
 import json
 import os
 import re
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
-from html import escape
-from urllib.parse import urlparse
+from html import escape, unescape
+from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
@@ -34,6 +36,10 @@ HOSTS = {"old": "https://old.reddit.com", "www": "https://www.reddit.com"}
 DEFAULT_HOST = os.environ.get("REDDIT_HOST", "old")   # old | www
 IMG_RE = re.compile(r"\.(jpe?g|png|gif|webp|avif)$", re.I)
 SORTS = ["hot", "new", "top", "rising", "best", "controversial"]
+TEXT_CACHE_DIR = os.path.join(os.environ.get("REDDIT_CACHE_DIR") or
+                              os.path.join(tempfile.gettempdir(), "reddit_cache"), "selftext")
+TEXT_CACHE_DAYS = 7     # cached post texts older than this are deleted
+TEXT_DELAY = 0.5        # seconds between expando requests
 
 
 def _load_cookie():
@@ -75,7 +81,7 @@ def _load_cookie():
     return None
 
 
-def fetch(url):
+def fetch(url, session=None):
     """Reddit needs BOTH a valid reddit_session cookie and curl_cffi's browser TLS fingerprint,
     and we scrape old.reddit.com. Anything else is refused up front with a clear message."""
     try:
@@ -91,7 +97,7 @@ def fetch(url):
         raise RuntimeError(f"refusing to send the Reddit cookie to {host!r}")
     # Only the Cookie header: impersonate= supplies Chrome's own UA/Accept headers, and overriding
     # them with a different UA than the TLS fingerprint is what gets a 403.
-    r = cr.get(url, headers={"Cookie": cookie}, impersonate="chrome120", timeout=30)
+    r = (session or cr).get(url, headers={"Cookie": cookie}, impersonate="chrome120", timeout=30)
     if r.status_code >= 400:
         body = " ".join((r.text or "")[:300].split())
         raise RuntimeError(f"HTTP {r.status_code} from {url} (cookie may be expired); "
@@ -135,6 +141,8 @@ def parse_posts(html):
         flair_el = t.select_one("p.title .linkflairlabel")
         author_flair = tag.select_one("span.flair") if tag else None
         is_self = "self" in t.get("class", [])
+        # link/image posts can have body text too; old reddit marks their expand button "selftext"
+        has_text = is_self or t.select_one(".expando-button.selftext") is not None
         href = t.get("data-url", "")
         if href.startswith("/"):
             href = BASE + href
@@ -165,6 +173,9 @@ def parse_posts(html):
             "image": image or None,                # full-size URL when the post links straight to an image
             "is_gallery": is_gallery,
             "is_self": is_self,
+            "has_text": has_text,
+            "selftext": "",                         # plain text, filled in by add_selftext()
+            "selftext_html": None,
             "is_crosspost": crosspost,
             "crosspost_parent": t.get("data-target-root-fullname") if crosspost else None,
             "link_flair_text": flair_el.get("title") or flair_el.get_text(strip=True) if flair_el else None,
@@ -183,6 +194,73 @@ def parse_posts(html):
 
     nxt = soup.select_one("span.next-button a")
     return out, (nxt["href"] if nxt else None)
+
+
+def parse_expando(body):
+    """Return the post text (<div class="md">...</div>) from an /api/expando response, or "" if none."""
+    body = body.strip()
+    if body.startswith("&lt;"):          # the response is entity-escaped HTML
+        body = unescape(body)
+    md = BeautifulSoup(body, "html.parser").select_one("div.md")
+    if not md:
+        return ""
+    for tag, attr in (("a", "href"), ("img", "src")):
+        for el in md.find_all(tag):
+            if el.get(attr, "").startswith("/"):
+                el[attr] = urljoin(BASE, el[attr])
+    return str(md).strip()
+
+
+def _prune_text_cache():
+    cutoff = time.time() - TEXT_CACHE_DAYS * 86400
+    try:
+        for entry in os.scandir(TEXT_CACHE_DIR):
+            if entry.stat().st_mtime < cutoff:
+                os.remove(entry.path)
+    except OSError:
+        pass
+
+
+def add_selftext(posts, delay=TEXT_DELAY):
+    """Fill in selftext / selftext_html. A failed request leaves that post without text
+    (it is retried next run) and never fails the whole feed."""
+    _prune_text_cache()
+    session = None
+    requested = failures = 0
+    for p in posts:
+        if not p["has_text"] or not re.fullmatch(r"t3_[a-z0-9]+", p["name"]):
+            continue
+        path = os.path.join(TEXT_CACHE_DIR, f'{p["name"]}.{int(p["edited"])}.html')
+        try:
+            with open(path, encoding="utf-8") as f:
+                html = f.read()
+        except OSError:
+            if failures >= 3:            # keep using the cache, stop asking Reddit
+                continue
+            if requested:
+                time.sleep(delay)
+            requested += 1
+            try:
+                if session is None:      # reuse one connection for all the requests
+                    from curl_cffi import requests as cr
+                    session = cr.Session()
+                body = fetch(f'{BASE}/api/expando?link_id={p["name"]}&renderstyle=html', session)
+                html = parse_expando(body)
+            except Exception as e:
+                failures = 3 if "HTTP 429" in str(e) else failures + 1
+                print(f'no text for {p["name"]}: {e}', file=sys.stderr)
+                continue
+            try:
+                os.makedirs(TEXT_CACHE_DIR, mode=0o700, exist_ok=True)
+                tmp = f"{path}.{os.getpid()}.tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(html)
+                os.replace(tmp, path)
+            except OSError:
+                pass
+        if html:
+            p["selftext_html"] = html
+            p["selftext"] = BeautifulSoup(html, "html.parser").get_text().strip()
 
 
 ATOM = "http://www.w3.org/2005/Atom"
@@ -226,7 +304,7 @@ def to_atom(posts, subreddit, sort="new", description=""):
                   f' <span><a href="{full}">[{c["num_comments"]} comments]</a></span>'
                   f' &#32; <span>score: {c["score"]}</span>')
         ET.SubElement(e, q("content"), type="html").text = (
-            f'<!-- SC_OFF -->{_media_html(c)}{footer}<!-- SC_ON -->')
+            f'{_media_html(c)}<!-- SC_OFF -->{c.get("selftext_html") or ""}<!-- SC_ON -->{footer}')
         ET.SubElement(e, q("id")).text = c["name"]
         ET.SubElement(e, q("link"), href=full)
         if c["created_iso"]:
@@ -242,8 +320,9 @@ def to_atom(posts, subreddit, sort="new", description=""):
         ['<?xml version="1.0" encoding="UTF-8"?>\n', "\n"])
 
 
-def scrape(sub, pages=1, delay=2.0, sort="new", t=None, host=None):
-    """Fetch up to `pages` pages of /r/<sub>/<sort>/ and return the parsed posts."""
+def scrape(sub, pages=1, delay=2.0, sort="new", t=None, host=None, text=True):
+    """Fetch up to `pages` pages of /r/<sub>/<sort>/ and return the parsed posts
+    (with their body text unless text=False)."""
     url = f"{HOSTS[host or DEFAULT_HOST]}/r/{sub}/{sort}/"
     if t and sort in ("top", "controversial"):
         url += f"?t={t}"
@@ -256,6 +335,8 @@ def scrape(sub, pages=1, delay=2.0, sort="new", t=None, host=None):
         url = nxt
         if i + 1 < pages:
             time.sleep(delay)
+    if text:
+        add_selftext(posts)
     return posts
 
 
@@ -273,6 +354,7 @@ def main():
     ap.add_argument("--host", choices=list(HOSTS), default=DEFAULT_HOST,
                     help="fetch from old.reddit.com or www.reddit.com (default: old; env REDDIT_HOST)")
     ap.add_argument("--delay", type=float, default=2.0, help="seconds between page requests")
+    ap.add_argument("--no-text", action="store_true", help="don't fetch post body text (fewer requests)")
     args = ap.parse_args()
 
     stdout = args.out == "-"
@@ -284,7 +366,7 @@ def main():
     if args.file:
         posts, _ = parse_posts(open(args.file, encoding="utf-8").read())
     else:
-        posts = scrape(sub, args.pages, args.delay, args.sort, args.time, args.host)
+        posts = scrape(sub, args.pages, args.delay, args.sort, args.time, args.host, text=not args.no_text)
 
     if stdout:
         if fmt == "json":
